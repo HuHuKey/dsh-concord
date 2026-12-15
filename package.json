@@ -1,0 +1,55 @@
+{
+  "name": "dsh-concord",
+  "version": "0.1.0",
+  "description": "Native DeepSeek Harness (DSH) Cordis plugin for Concord multi-agent collaboration: shared SQLite tasks, optimistic concurrency, file-overlap checks, and in-process session messaging without deploying concord locally.",
+  "author": "HuHuKey",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./store": "./lib/store.js",
+    "./worktree": "./lib/worktree.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/*.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "concord",
+    "multi-agent",
+    "worktree",
+    "task-coordination"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HuHuKey/dsh-concord.git"
+  },
+  "homepage": "https://github.com/HuHuKey/dsh-concord#readme",
+  "bugs": {
+    "url": "https://github.com/HuHuKey/dsh-concord/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

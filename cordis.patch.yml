@@ -1,0 +1,15 @@
+# dsh-concord: native multi-agent task & messaging coordination inside DeepSeek Harness.
+#   dbRelativePath   path relative to the primary Git repository root for shared state
+#   autoWake         deliver concord_send_message directly to target DSH sessions in-process
+#   defaultDelivery  default delivery mode for in-process wakes ("steer" or "queue")
+#   maxMessageBytes  maximum UTF-8 byte length of a single message
+#   maxListLimit     maximum tasks/messages returned per concord_inspect call
+- insert:
+    - id: concord
+      name: dsh-concord
+      config:
+        dbRelativePath: .concord/dsh-concord.sqlite
+        autoWake: true
+        defaultDelivery: steer
+        maxMessageBytes: 65536
+        maxListLimit: 50
