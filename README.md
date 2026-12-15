@@ -7,7 +7,7 @@ Native [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness)
 Instead of deploying `concord` / `concord-mcp` locally, running stdio MCP subprocesses, and maintaining detached `concord_wake.py` PID watchers, `dsh-concord` runs natively inside the DSH Host process:
 
 - **Zero native build scripts**: uses Node's built-in `node:sqlite` (`DatabaseSync`, WAL mode) on Node 22.19+/24+ (with a JSON fallback on older Node), avoiding `ERR_PNPM_IGNORED_BUILDS` during `dsh plugin add`.
-- **Git worktree aware**: resolves linked `.git` worktrees via `commondir` back to the primary repository root so parallel agents (e.g. from `dsh-assign` or `git worktree add`) automatically share one `.concord/dsh-concord.sqlite` board.
+- **Git worktree aware**: resolves linked `.git` worktrees via `commondir` back to the primary repository root so parallel agents across `git worktree` checkouts automatically share one `.concord/dsh-concord.sqlite` board.
 - **In-process session wakes**: `concord_send_message` persists messages and directly delivers them via `ctx.sessionController.resolveAgent` (`steer` or `queue`).
 
 ## Install
