@@ -1,25 +1,21 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { startConcordHubServer } from "../lib/hub-server.js";
 import {
 	apply,
-	CHECK_OVERLAPS_TOOL,
+	FINISH_WORK_TOOL,
 	INSPECT_TOOL,
+	MCP_CALL_TOOL,
 	normalizeConfig,
-	REGISTER_TOOL,
-	SEND_MESSAGE_TOOL,
-	UPSERT_TASK_TOOL
+	START_WORK_TOOL,
+	STEER_TOOL,
+	UPDATE_WORK_TOOL
 } from "../lib/index.js";
-import { assertSafeRemoteUrl } from "../lib/remote-client.js";
-import {
-	isProfileDir,
-	normalizeGitRemoteUrl,
-	resolvePrimaryRepoRoot,
-	resolveWorkspaceKey
-} from "../lib/worktree.js";
+import { resolveSafeMcpUrl } from "../lib/mcp-http.js";
+import { isProfileDir, resolvePrimaryRepoRoot } from "../lib/worktree.js";
 
 function createMockDshContext(agentsById) {
 	const tools = new Map();
@@ -80,25 +76,6 @@ function makeMockAgent(id, cwd) {
 	};
 }
 
-function createFakeRepo(dir, originUrl) {
-	mkdirSync(join(dir, ".git"), { recursive: true });
-	if (originUrl) {
-		writeFileSync(
-			join(dir, ".git", "config"),
-			`[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = ${originUrl}\n`
-		);
-	}
-}
-
-async function waitFor(predicate, timeoutMs = 3000) {
-	const start = Date.now();
-	while (Date.now() - start < timeoutMs) {
-		if (predicate()) return true;
-		await new Promise((r) => setTimeout(r, 25));
-	}
-	return false;
-}
-
 test("linked git worktree resolves to primary repository root and guards profile dirs", () => {
 	const root = mkdtempSync(join(tmpdir(), "dsh-concord-wt-"));
 	try {
@@ -124,244 +101,255 @@ test("linked git worktree resolves to primary repository root and guards profile
 	}
 });
 
-test("normalizeGitRemoteUrl and resolveWorkspaceKey align SSH and HTTPS clones", () => {
-	assert.equal(
-		normalizeGitRemoteUrl("git@github.com:HuHuKey/dsh-concord.git"),
-		"github.com/huhukey/dsh-concord"
-	);
-	assert.equal(
-		normalizeGitRemoteUrl("https://github.com/HuHuKey/dsh-concord.git"),
-		"github.com/huhukey/dsh-concord"
-	);
-	assert.equal(
-		normalizeGitRemoteUrl("ssh://git@gitlab.com/team/sub/proj.git"),
-		"gitlab.com/team/sub/proj"
-	);
+test("resolveSafeMcpUrl enforces HTTPS on non-loopback and normalizes /mcp path", () => {
+	assert.throws(() => resolveSafeMcpUrl("http://concord.example.com", false), /insecure/i);
+	assert.equal(resolveSafeMcpUrl("https://concord.example.com", false), "https://concord.example.com/mcp");
+	assert.equal(resolveSafeMcpUrl("https://concord.example.com/custom/mcp", false), "https://concord.example.com/custom/mcp");
+	assert.equal(resolveSafeMcpUrl("http://127.0.0.1:8787", false), "http://127.0.0.1:8787/mcp");
+	assert.equal(resolveSafeMcpUrl("http://100.64.0.5:8787", true), "http://100.64.0.5:8787/mcp");
 
-	const root = mkdtempSync(join(tmpdir(), "dsh-concord-ws-"));
-	try {
-		const cloneA = join(root, "machine-a", "proj");
-		const cloneB = join(root, "machine-b", "proj-copy");
-		createFakeRepo(cloneA, "git@github.com:HuHuKey/my-app.git");
-		createFakeRepo(cloneB, "https://github.com/HuHuKey/my-app.git");
-
-		assert.equal(resolveWorkspaceKey(cloneA), "github.com/huhukey/my-app");
-		assert.equal(resolveWorkspaceKey(cloneB), "github.com/huhukey/my-app");
-		assert.equal(resolveWorkspaceKey(cloneA, "custom-board"), "custom-board");
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
+	const autoRemote = normalizeConfig({}, { DSH_CONCORD_REMOTE_URL: "https://hub.example.com" });
+	assert.equal(autoRemote.mode, "remote");
+	const autoLocal = normalizeConfig({}, {});
+	assert.equal(autoLocal.mode, "local");
+	assert.equal(autoLocal.command, "concord-mcp");
+	assert.deepEqual(autoLocal.args, []);
 });
 
-test("local mode: tasks, optimistic concurrency, overlap detection, and in-process wakes", async () => {
-	const root = mkdtempSync(join(tmpdir(), "dsh-concord-local-"));
+test("local stdio mode connects to concord-mcp, injects CONCORD_AGENT_KIND=dsh, uses update_work(prompt) for steer, and triggers DSH in-process wake", async () => {
+	const root = mkdtempSync(join(tmpdir(), "dsh-concord-stdio-"));
 	const primary = join(root, "app");
-	const worktree = join(root, "app-wt-a");
+	const worktree = join(root, "app-wt");
 	const gitCommon = join(primary, ".git");
-	const wtGitDir = join(gitCommon, "worktrees", "app-wt-a");
+	const wtGitDir = join(gitCommon, "worktrees", "app-wt");
 	mkdirSync(wtGitDir, { recursive: true });
 	mkdirSync(worktree, { recursive: true });
 	writeFileSync(join(worktree, ".git"), `gitdir: ${wtGitDir}\n`);
 	writeFileSync(join(wtGitDir, "commondir"), "../..\n");
 
+	const mockServerPath = join(root, "mock-concord-stdio.mjs");
+	writeFileSync(
+		mockServerPath,
+		`
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "mock-concord", version: "0.1.0" } }
+    }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          { name: "inspect_work", description: "Inspect workspace" },
+          { name: "start_work", description: "Start work" },
+          { name: "update_work", description: "Update work or prompt peer" },
+          { name: "finish_work", description: "Finish work" }
+        ]
+      }
+    }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    const { name, arguments: args } = msg.params;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ tool: name, args, cwd: process.cwd(), agentId: process.env.CONCORD_AGENT_ID, agentKind: process.env.CONCORD_AGENT_KIND }) }],
+        structuredContent: { tool: name, args, cwd: process.cwd(), agentId: process.env.CONCORD_AGENT_ID, agentKind: process.env.CONCORD_AGENT_KIND }
+      }
+    }) + "\\n");
+  }
+});
+`
+	);
+
 	const manager = makeMockAgent("sess-mgr", primary);
 	const worker = makeMockAgent("sess-wrk", worktree);
-	const agentsById = new Map([
-		[manager.id, manager],
-		[worker.id, worker]
-	]);
-	const { ctx, tools, dispose } = createMockDshContext(agentsById);
-	apply(ctx, { mode: "local" });
+	const { ctx, tools, dispose } = createMockDshContext(
+		new Map([
+			[manager.id, manager],
+			[worker.id, worker]
+		])
+	);
+
+	apply(ctx, {
+		mode: "local",
+		command: process.execPath,
+		args: [mockServerPath]
+	});
 
 	try {
-		await tools.get(REGISTER_TOOL).execute({ alias: "Lead", role: "manager" }, { agent: manager });
-		await tools.get(REGISTER_TOOL).execute({ alias: "WorkerA", role: "worker" }, { agent: worker });
+		const inspected = await tools.get(INSPECT_TOOL).execute({}, { agent: worker });
+		assert.equal(inspected.mode, "local");
+		assert.equal(inspected.mcpTool, "inspect_work");
+		assert.equal(inspected.structuredContent.cwd, primary);
+		assert.equal(inspected.structuredContent.agentId, "sess-wrk");
+		assert.equal(inspected.structuredContent.agentKind, "dsh");
 
-		const created = await tools.get(UPSERT_TASK_TOOL).execute(
-			{
-				title: "Refactor auth",
-				status: "in_progress",
-				owner_session_id: worker.id,
-				branch: "feat/auth",
-				files: ["src/auth.ts", "src/token.ts"]
-			},
+		const started = await tools
+			.get(START_WORK_TOOL)
+			.execute({ task_id: "t-1", title: "Implement feature", files: ["src/a.ts"] }, { agent: worker });
+		assert.equal(started.mcpTool, "start_work");
+		assert.equal(started.structuredContent.args.kind, "dsh");
+		assert.equal(started.structuredContent.args.agent_id, "sess-wrk");
+		assert.deepEqual(started.structuredContent.args.files, ["src/a.ts"]);
+
+		const steered = await tools.get(STEER_TOOL).execute(
+			{ to_agent_id: worker.id, content: "Add regression tests", mode: "steer" },
 			{ agent: manager }
 		);
-		assert.equal(created.created, true);
-		assert.equal(created.task.version, 1);
-
-		const updated = await tools.get(UPSERT_TASK_TOOL).execute(
-			{
-				task_id: created.task.id,
-				expected_version: 1,
-				status: "review",
-				update_body: "Unit tests passing (12/12)",
-				update_kind: "test_evidence"
-			},
-			{ agent: worker }
-		);
-		assert.equal(updated.task.version, 2);
-
-		await assert.rejects(
-			() =>
-				tools.get(UPSERT_TASK_TOOL).execute(
-					{ task_id: created.task.id, expected_version: 1, status: "done" },
-					{ agent: manager }
-				),
-			(err) => err?.code === "VERSION_CONFLICT"
-		);
-
-		const overlapRes = await tools
-			.get(CHECK_OVERLAPS_TOOL)
-			.execute({ files: ["src/auth.ts", "src/other.ts"] }, { agent: manager });
-		assert.equal(overlapRes.overlaps.length, 1);
-		assert.deepEqual(overlapRes.overlaps[0].files, ["src/auth.ts"]);
-
-		const sent = await tools.get(SEND_MESSAGE_TOOL).execute(
-			{
-				to_session_id: worker.id,
-				task_id: created.task.id,
-				message: "Please rebase onto main.",
-				delivery: "steer"
-			},
-			{ agent: manager }
-		);
-		assert.equal(sent.wokeSession, true);
+		assert.equal(steered.mcpTool, "update_work");
+		assert.equal(steered.structuredContent.args.operation, "prompt");
+		assert.equal(steered.structuredContent.args.delivery_mode, "steer");
+		assert.ok(steered.structuredContent.args.idempotency_key);
+		assert.equal(steered.wokeLocalSession, true);
 		assert.equal(worker.steered.length, 1);
-		assert.match(worker.steered[0].content[0].text, /Please rebase onto main/);
+		assert.match(worker.steered[0].content[0].text, /Add regression tests/);
 
-		const board = await tools
-			.get(INSPECT_TOOL)
-			.execute({ task_id: created.task.id }, { agent: worker });
-		assert.equal(board.mode, "local");
-		assert.equal(board.agents.length, 2);
-		assert.equal(board.tasks.length, 1);
-		assert.equal(board.updates.length, 1);
-		assert.equal(board.messages.length, 1);
+		const listed = await tools.get(MCP_CALL_TOOL).execute({ action: "list" }, { agent: manager });
+		assert.equal(listed.tools.length, 4);
+		const updated = await tools
+			.get(UPDATE_WORK_TOOL)
+			.execute({ task_id: "t-1", kind: "progress", content: "Tests added" }, { agent: worker });
+		assert.equal(updated.mcpTool, "update_work");
+		assert.equal(updated.structuredContent.args.agent_id, "sess-wrk");
 	} finally {
 		dispose();
 		rmSync(root, { recursive: true, force: true });
 	}
 });
 
-test("security guards: hub refuses unauthenticated non-loopback & client refuses insecure remote http", async () => {
-	await assert.rejects(
-		() => startConcordHubServer({ host: "0.0.0.0", port: 0 }),
-		/requires an authToken/i
-	);
+test("remote Streamable HTTP mode connects to concord-mcp /mcp with Bearer auth and handles JSON + SSE responses", async () => {
+	const expectedToken = "oauth-access-token-123";
+	const receivedCalls = [];
 
-	assert.throws(() => assertSafeRemoteUrl("http://concord.example.com", false), /insecure/i);
-	assert.doesNotThrow(() => assertSafeRemoteUrl("https://concord.example.com", false));
-	assert.doesNotThrow(() => assertSafeRemoteUrl("http://127.0.0.1:8787", false));
-	assert.doesNotThrow(() => assertSafeRemoteUrl("http://100.64.0.5:8787", true));
+	const server = createServer(async (req, res) => {
+		if (req.url !== "/mcp" || req.method !== "POST") {
+			res.writeHead(404).end();
+			return;
+		}
+		if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+			res.writeHead(401, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ error: "unauthorized" }));
+			return;
+		}
+		const chunks = [];
+		for await (const c of req) chunks.push(c);
+		const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
 
-	const autoRemote = normalizeConfig({}, { DSH_CONCORD_REMOTE_URL: "https://hub.example.com" });
-	assert.equal(autoRemote.mode, "remote");
-	assert.equal(autoRemote.remoteUrl, "https://hub.example.com");
-
-	const autoLocal = normalizeConfig({}, {});
-	assert.equal(autoLocal.mode, "local");
-});
-
-test("remote mode: cross-machine task sync, Bearer auth, optimistic lock 409, and real-time SSE wake", async () => {
-	const root = mkdtempSync(join(tmpdir(), "dsh-concord-remote-"));
-	const hubDataDir = join(root, "hub-data");
-	const repoA = join(root, "machine-a", "demo");
-	const repoB = join(root, "machine-b", "demo");
-	createFakeRepo(repoA, "git@github.com:HuHuKey/demo-repo.git");
-	createFakeRepo(repoB, "https://github.com/HuHuKey/demo-repo.git");
-
-	const token = "super-secret-concord-token";
-	const hub = await startConcordHubServer({
-		host: "127.0.0.1",
-		port: 0,
-		dataDir: hubDataDir,
-		authToken: token
+		if (rpc.method === "initialize") {
+			res.writeHead(200, { "Content-Type": "application/json", "Mcp-Session-Id": "sess-remote-1" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: rpc.id,
+					result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "concord-mcp-cloud-gateway", version: "0.7.0" } }
+				})
+			);
+			return;
+		}
+		if (rpc.method === "notifications/initialized") {
+			res.writeHead(202).end();
+			return;
+		}
+		if (rpc.method === "tools/list") {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: rpc.id,
+					result: {
+						tools: [
+							{ name: "get_task_progress", description: "Read-only progress" },
+							{ name: "inspect_work", description: "Inspect work" },
+							{ name: "steer_agent", description: "Steer target agent" },
+							{ name: "finish_work", description: "Finish work" }
+						]
+					}
+				})
+			);
+			return;
+		}
+		if (rpc.method === "tools/call") {
+			receivedCalls.push(rpc.params);
+			if (rpc.params.name === "steer_agent") {
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				const payload = {
+					jsonrpc: "2.0",
+					id: rpc.id,
+					result: {
+						content: [{ type: "text", text: JSON.stringify({ delivered: true, to: rpc.params.arguments.to_agent_id }) }],
+						structuredContent: { delivered: true, to: rpc.params.arguments.to_agent_id }
+					}
+				};
+				res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: rpc.id,
+					result: {
+						content: [{ type: "text", text: JSON.stringify({ ok: true, tool: rpc.params.name, args: rpc.params.arguments }) }],
+						structuredContent: { ok: true, tool: rpc.params.name, args: rpc.params.arguments }
+					}
+				})
+			);
+			return;
+		}
+		res.writeHead(400).end();
 	});
 
-	// Verify unauthorized request is rejected with 401.
-	const unauthRes = await fetch(`${hub.baseUrl}/v1/inspect?workspace=test`);
-	assert.equal(unauthRes.status, 401);
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address();
+	const remoteUrl = `http://127.0.0.1:${port}`;
 
-	const agentA = makeMockAgent("sess-machine-a", repoA);
-	const agentB = makeMockAgent("sess-machine-b", repoB);
+	const agent = makeMockAgent("local-dsh-mgr", tmpdir());
+	const badHost = createMockDshContext(new Map([[agent.id, agent]]));
+	apply(badHost.ctx, { mode: "remote", remoteUrl, authToken: "wrong-token" });
 
-	// Machine A and Machine B have completely separate DSH hosts (neither knows the other's local session).
-	const hostA = createMockDshContext(new Map([[agentA.id, agentA]]));
-	const hostB = createMockDshContext(new Map([[agentB.id, agentB]]));
-
-	apply(hostA.ctx, {
-		mode: "remote",
-		remoteUrl: hub.baseUrl,
-		authToken: token,
-		remoteWakeStream: true
-	});
-	apply(hostB.ctx, {
-		mode: "remote",
-		remoteUrl: hub.baseUrl,
-		authToken: token,
-		remoteWakeStream: true
-	});
+	const goodHost = createMockDshContext(new Map([[agent.id, agent]]));
+	apply(goodHost.ctx, { mode: "remote", remoteUrl, authToken: expectedToken, workspaceId: "ws-linux-1" });
 
 	try {
-		await hostA.tools.get(REGISTER_TOOL).execute({ alias: "MacBook", role: "manager" }, { agent: agentA });
-		await hostB.tools.get(REGISTER_TOOL).execute({ alias: "LinuxGPU", role: "worker" }, { agent: agentB });
-
-		// Give Machine B's SSE subscription a moment to attach.
-		await new Promise((r) => setTimeout(r, 120));
-
-		// Machine A creates a task; Machine B sees it via normalized Git origin workspaceKey.
-		const created = await hostA.tools.get(UPSERT_TASK_TOOL).execute(
-			{
-				title: "Train GRPO checkpoint",
-				status: "in_progress",
-				owner_session_id: agentB.id,
-				files: ["train/grpo.py"]
-			},
-			{ agent: agentA }
-		);
-		assert.equal(created.mode, "remote");
-		assert.equal(created.workspaceKey, "github.com/huhukey/demo-repo");
-
-		const boardB = await hostB.tools.get(INSPECT_TOOL).execute({}, { agent: agentB });
-		assert.equal(boardB.mode, "remote");
-		assert.equal(boardB.agents.length, 2);
-		assert.equal(boardB.tasks.length, 1);
-		assert.equal(boardB.tasks[0].title, "Train GRPO checkpoint");
-
-		// Optimistic locking propagates VERSION_CONFLICT over HTTP 409.
-		await hostB.tools.get(UPSERT_TASK_TOOL).execute(
-			{ task_id: created.task.id, expected_version: 1, status: "review" },
-			{ agent: agentB }
-		);
 		await assert.rejects(
-			() =>
-				hostA.tools.get(UPSERT_TASK_TOOL).execute(
-					{ task_id: created.task.id, expected_version: 1, status: "done" },
-					{ agent: agentA }
-				),
-			(err) => err?.code === "VERSION_CONFLICT"
+			() => badHost.tools.get(INSPECT_TOOL).execute({}, { agent }),
+			/HTTP 401/
 		);
 
-		// Machine A sends a message to Machine B; Machine B is woken in-process via SSE!
-		const sent = await hostA.tools.get(SEND_MESSAGE_TOOL).execute(
-			{
-				to_session_id: agentB.id,
-				task_id: created.task.id,
-				message: "Switch learning rate to 1e-6 and re-run eval.",
-				delivery: "steer"
-			},
-			{ agent: agentA }
-		);
-		assert.equal(sent.notifiedSubscribers, 1);
+		const progress = await goodHost.tools
+			.get(INSPECT_TOOL)
+			.execute({ task_id: "task-42" }, { agent });
+		assert.equal(progress.mode, "remote");
+		assert.equal(progress.mcpTool, "get_task_progress");
+		assert.equal(progress.structuredContent.args.workspace_id, "ws-linux-1");
 
-		const delivered = await waitFor(() => agentB.steered.length === 1, 3000);
-		assert.equal(delivered, true, "Machine B should receive SSE wake in-process");
-		assert.match(agentB.steered[0].content[0].text, /Switch learning rate to 1e-6/);
+		const steered = await goodHost.tools.get(STEER_TOOL).execute(
+			{ to_agent_id: "codex-linux-1", content: "Run pytest now", mode: "queue" },
+			{ agent }
+		);
+		assert.equal(steered.mcpTool, "steer_agent");
+		assert.equal(steered.structuredContent.delivered, true);
+		assert.equal(steered.wokeLocalSession, false);
+
+		const finished = await goodHost.tools.get(FINISH_WORK_TOOL).execute(
+			{ task_id: "task-42", expected_version: 2, what_changed: "Completed tests", outcome: "complete" },
+			{ agent }
+		);
+		assert.equal(finished.mcpTool, "finish_work");
+		assert.equal(finished.structuredContent.args.agent_id, "local-dsh-mgr");
+		assert.equal(receivedCalls.length, 3);
 	} finally {
-		hostA.dispose();
-		hostB.dispose();
-		await hub.close();
-		rmSync(root, { recursive: true, force: true });
+		badHost.dispose();
+		goodHost.dispose();
+		await new Promise((resolve) => server.close(resolve));
 	}
 });

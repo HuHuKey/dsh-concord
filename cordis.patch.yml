@@ -1,38 +1,28 @@
-# dsh-concord: native multi-agent task & messaging coordination inside DeepSeek Harness.
+# dsh-concord: DeepSeek Harness integration plugin for Concord (`concord-mcp`).
 #
 # Modes:
 #   mode: "auto"     uses "remote" when remoteUrl (or $DSH_CONCORD_REMOTE_URL) is set, else "local"
-#   mode: "local"    zero-deploy embedded SQLite shared across Git worktrees + in-process wakes
-#   mode: "remote"   connects to a remote dsh-concord Hub over HTTPS/HTTP + Bearer token + SSE wakes
+#   mode: "local"    connects to locally installed `concord-mcp` over stdio (auto Git worktree root + CONCORD_AGENT_ID)
+#   mode: "remote"   connects to a remote Linux `concord-mcp` Streamable HTTP / OAuth 2.1 MCP server (`/mcp`)
 #
-# Optional remote client settings:
-#   remoteUrl: https://concord.example.com
+# Local mode options:
+#   command: concord-mcp
+#   args: []
+#
+# Remote mode options:
+#   remoteUrl: https://concord.example.com/mcp
 #   authTokenEnv: DSH_CONCORD_AUTH_TOKEN
 #   allowInsecureHttp: false   # set true only for private LAN / Tailscale http:// endpoints
-#   remoteWakeStream: true     # subscribe to SSE for real-time cross-machine wakes
-#   workspaceId: ""            # optional override; defaults to canonical Git origin remote
-#
-# Optional embedded Hub server (only active in local mode when server.enabled is true):
-#   server:
-#     enabled: false
-#     host: 127.0.0.1
-#     port: 8787
-#     authTokenEnv: DSH_CONCORD_SERVER_TOKEN
+#   workspaceId: ""            # optional Concord workspace_id override
 - insert:
     - id: concord
       name: dsh-concord
       config:
         mode: auto
-        dbRelativePath: .concord/dsh-concord.sqlite
+        command: concord-mcp
+        args: []
+        authTokenEnv: DSH_CONCORD_AUTH_TOKEN
+        allowInsecureHttp: false
         autoWake: true
         defaultDelivery: steer
-        maxMessageBytes: 65536
-        maxListLimit: 50
-        remoteWakeStream: true
-        allowInsecureHttp: false
-        authTokenEnv: DSH_CONCORD_AUTH_TOKEN
-        server:
-          enabled: false
-          host: 127.0.0.1
-          port: 8787
-          authTokenEnv: DSH_CONCORD_SERVER_TOKEN
+        timeoutMs: 20000

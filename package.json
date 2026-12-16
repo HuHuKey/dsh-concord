@@ -1,33 +1,27 @@
 {
   "name": "dsh-concord",
-  "version": "0.2.0",
-  "description": "Native DeepSeek Harness (DSH) Cordis plugin for Concord multi-agent collaboration: supports both zero-deploy local SQLite mode and authenticated remote Hub mode with real-time SSE cross-machine session wakes.",
+  "version": "0.3.0",
+  "description": "Native DeepSeek Harness (DSH) Cordis plugin integrating Concord (concord-mcp): connects seamlessly to local concord-mcp (stdio + Git worktree resolution + in-process DSH wakes) or a remote Linux concord-mcp server (Streamable HTTP / OAuth 2.1 MCP).",
   "author": "HuHuKey",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
-  "bin": {
-    "dsh-concord-hub": "./bin/hub.js"
-  },
   "exports": {
     ".": "./lib/index.js",
-    "./store": "./lib/store.js",
+    "./mcp-stdio": "./lib/mcp-stdio.js",
+    "./mcp-http": "./lib/mcp-http.js",
     "./worktree": "./lib/worktree.js",
-    "./hub-server": "./lib/hub-server.js",
-    "./remote-client": "./lib/remote-client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
-    "bin/*.js",
     "lib/*.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js",
-    "hub": "node bin/hub.js"
+    "test": "node --test test/*.test.js"
   },
   "dsh": {
     "bundle": {
@@ -44,10 +38,10 @@
     "dsh-plugin",
     "cordis",
     "concord",
+    "concord-mcp",
+    "mcp",
     "multi-agent",
-    "worktree",
-    "remote-hub",
-    "task-coordination"
+    "worktree"
   ],
   "repository": {
     "type": "git",
